@@ -1,0 +1,4 @@
+interface:
+  display_name: "Android Watcher"
+  short_description: "Use an Android phone to debug hardware, audio and motion"
+  default_prompt: "Use $android-watcher to observe the connected hardware with my Android phone and report what the evidence shows."

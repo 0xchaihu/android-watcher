@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Android Watcher</title>
+<style>body{font:18px system-ui,sans-serif;margin:2rem;max-width:42rem}button{font-size:1rem;padding:.7rem 1rem}#status{white-space:pre-wrap;padding:1rem;background:#eff5f7}</style>
+<h1>Android Watcher</h1>
+<p id="status">Keep this page open in the foreground. Allow access to the camera, microphone or motion sensors when prompted.</p>
+<button id="start">Start</button> <button id="stop" disabled>Stop</button>
+<script>
+(function () {
+  const query = new URLSearchParams(location.search);
+  const kind = query.get('kind'), duration = Number(query.get('duration'));
+  const imu = kind === 'imu' || query.get('imu') === '1';
+  const facing = query.get('facing');
+  const status = document.getElementById('status');
+  const start = document.getElementById('start'), stop = document.getElementById('stop');
+  const api = {media: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+    recorder: !!window.MediaRecorder, motion: !!window.DeviceMotionEvent, orientation: !!window.DeviceOrientationEvent};
+  const formats = {
+    video:['video/webm;codecs=vp8,opus','video/webm','video/mp4'],
+    audio:['audio/webm;codecs=opus','audio/webm','audio/mp4']
+  };
+  function codecs(type) {
+    if (!api.recorder) return [];
+    if (!MediaRecorder.isTypeSupported) return ['default'];
+    return formats[type].filter(mime => MediaRecorder.isTypeSupported(mime));
+  }
+  api.accelerometer = !!window.Accelerometer;
+  api.gyroscope = !!window.Gyroscope;
+  api.imageCapture = !!(window.ImageCapture && window.ImageCapture.prototype.takePhoto);
+  api.audioCodecs = codecs('audio');
+  api.videoCodecs = codecs('video');
+  const hasMotion = api.motion || api.accelerometer || api.gyroscope;
+  let stream, recorder, poll, timer, started, busy, ended, chunks = [], samples = [], angles = {};
+  let sensorTimer, sensors = [];
+  async function send(name, body) {
+    const response = await fetch(name, {method:'POST', body:body});
+    if (!response.ok) throw new Error('Local transfer failed');
+  }
+  const notify = data => send('event', JSON.stringify(data));
+  if (kind === 'probe') {
+    start.disabled = true;
+    const observed = {photo:api.media, audio:api.media && !!api.audioCodecs.length,
+      video:api.media && !!api.videoCodecs.length, imu:hasMotion, api:api};
+    notify({type:'finished', observed:observed}).then(() => {
+      status.textContent = 'Browser check complete. No media or sensor data was captured.';
+    }).catch(() => { status.textContent = 'Could not send the browser check results to the computer.'; });
+    return;
+  }
+  function orientation(e) { angles = e; }
+  function sample(values) {
+    if (values.some(Number.isFinite))
+      samples.push([new Date().toISOString(), performance.now()-started].concat(values, [angles.alpha, angles.beta, angles.gamma]).join(','));
+  }
+  function genericSensors() {
+    if (samples.length || ended || !(api.accelerometer || api.gyroscope)) return;
+    for (const type of ['Accelerometer', 'Gyroscope']) {
+      if (!window[type]) continue;
+      try {
+        const sensor = new window[type]({frequency:60});
+        sensor.onreading = () => {
+          const degrees = value => Number.isFinite(value) ? value * 180 / Math.PI : null;
+          sample(type === 'Accelerometer' ? [sensor.x,sensor.y,sensor.z,null,null,null] :
+            [null,null,null,degrees(sensor.z),degrees(sensor.x),degrees(sensor.y)]);
+        };
+        sensor.start();
+        sensors.push(sensor);
+      } catch (_) {}
+    }
+    if (sensors.length) window.removeEventListener('devicemotion', motion);
+  }
+  function motion(e) {
+    const a = e.accelerationIncludingGravity || e.acceleration || {}, r = e.rotationRate || {};
+    sample([a.x, a.y, a.z, r.alpha, r.beta, r.gamma]);
+  }
+  function release() {
+    clearInterval(poll); clearTimeout(timer);
+    clearTimeout(sensorTimer);
+    sensors.forEach(sensor => sensor.stop());
+    sensors = [];
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    window.removeEventListener('devicemotion', motion);
+    window.removeEventListener('deviceorientation', orientation);
+    stop.disabled = true;
+  }
+  function fail(error) {
+    ended = true; release();
+    status.textContent = 'Capture failed. ' + error.message;
+    notify({type:'error', message:String(error.message), api:api}).catch(() => {});
+  }
+  async function finish() {
+    release();
+    if (recorder) {
+      const mime = recorder.mimeType || (chunks[0] && chunks[0].type) || '';
+      await send(kind + (mime.indexOf('mp4') >= 0 ? '.mp4' : '.webm'), new Blob(chunks,{type:mime}));
+    }
+    if (imu && !samples.length && !recorder) throw new Error('No motion samples received');
+    if (imu && samples.length) {
+      const header = 'timestamp,monotonic_ms,x,y,z,alpha,beta,gamma,yaw,pitch,roll\n';
+      await send('imu.csv', new Blob([header, samples.join('\n')], {type:'text/csv'}));
+    }
+    await notify({type:'finished', samples:samples.length, elapsed_ms:performance.now()-started});
+    status.textContent = 'Capture complete. You can close this page.';
+  }
+  function end() {
+    if (ended) return;
+    ended = true; clearInterval(poll); clearTimeout(timer);
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    else finish().catch(fail);
+  }
+  async function run() {
+    if (busy) return;
+    busy = true; start.disabled = true;
+    if (imu && !hasMotion) throw new Error('DeviceMotion unavailable');
+    if (imu && api.motion && DeviceMotionEvent.requestPermission) {
+      if (await DeviceMotionEvent.requestPermission() !== 'granted') throw new Error('Motion permission denied');
+    }
+    const video = kind === 'video' || kind === 'photo', audio = kind === 'audio' || kind === 'video';
+    if (audio && !api.recorder) throw new Error('MediaRecorder unavailable');
+    if (video || audio) {
+      if (!api.media) throw new Error('getUserMedia unavailable');
+      if (facing === 'external') throw new Error('External camera selection unavailable');
+      const mode = facing === 'front' ? 'user' : 'environment';
+      stream = await navigator.mediaDevices.getUserMedia({audio:audio,
+        video:video && {facingMode:facing ? {exact:mode} : {ideal:mode}, width:{ideal:1920}, height:{ideal:1080}}});
+      if (video) {
+        const camera = stream.getVideoTracks()[0];
+        const settings = camera.getSettings ? camera.getSettings() : {};
+        api.camera = {width:settings.width, height:settings.height, facing:settings.facingMode};
+        if (facing && settings.facingMode && settings.facingMode !== mode) throw new Error('Unexpected camera facing');
+      }
+      if (ended) {release(); return;}
+    }
+    if (kind === 'photo') {
+      const track = stream.getVideoTracks()[0];
+      api.autofocus = 'camera_default';
+      try {
+        const modes = track.getCapabilities && track.getCapabilities().focusMode;
+        if (modes && modes.indexOf('continuous') >= 0) {
+          await track.applyConstraints({advanced:[{focusMode:'continuous'}]});
+          api.autofocus = track.getSettings().focusMode || 'continuous requested';
+        }
+      } catch (_) {}
+    }
+    if (audio) {
+      const candidates = video ? api.videoCodecs : api.audioCodecs;
+      for (const mime of candidates) {
+        try {
+          recorder = new MediaRecorder(stream, mime === 'default' ? undefined : {mimeType:mime});
+          break;
+        } catch (_) {}
+      }
+      if (!recorder) throw new Error('No compatible recording codec');
+      recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+      recorder.onerror = e => fail(e.error || new Error('Recorder failed'));
+      recorder.onstop = () => finish().catch(fail);
+      recorder.start(500);
+    }
+    started = performance.now();
+    if (imu) {
+      if (api.motion) window.addEventListener('devicemotion', motion);
+      if (api.orientation) window.addEventListener('deviceorientation', orientation);
+      sensorTimer = setTimeout(genericSensors, api.motion ? 600 : 0);
+    }
+    await notify({type:'started', api:api, mime:recorder && recorder.mimeType});
+    status.textContent = {photo:'Taking a photo...', video:'Recording video...', audio:'Recording audio...', imu:'Collecting motion data...'}[kind];
+    if (kind === 'photo') {
+      const el = document.createElement('video');
+      el.srcObject = stream; el.muted = true; await el.play();
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      let image, source = 'video_frame';
+      if (api.imageCapture) {
+        try {
+          const photo = await new ImageCapture(stream.getVideoTracks()[0]).takePhoto();
+          if (photo && photo.size && photo.type === 'image/jpeg') {image = photo; source = 'ImageCapture';}
+        } catch (_) {}
+      }
+      if (!image) {
+        const canvas = document.createElement('canvas');
+        canvas.width = el.videoWidth; canvas.height = el.videoHeight;
+        canvas.getContext('2d').drawImage(el,0,0);
+        image = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .95));
+      }
+      release(); await send('photo.jpg',image);
+      await notify({type:'photo', source:source}); end(); return;
+    }
+    stop.disabled = false;
+    timer = setTimeout(end, duration*1000);
+    poll = setInterval(() => fetch('status',{cache:'no-store'}).then(r => r.json())
+      .then(data => {if(data.stop) end();}).catch(() => {if (!ended) end();}), 300);
+  }
+  start.onclick = () => run().catch(fail);
+  stop.onclick = end;
+  window.addEventListener('pagehide', release);
+  setTimeout(() => {if (!(imu && api.motion && DeviceMotionEvent.requestPermission)) start.click();}, 100);
+})();
+</script>
+</html>

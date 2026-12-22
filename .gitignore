@@ -1,0 +1,26 @@
+# Local observation data and session state
+capture/
+.capture/
+.session.json
+.session.lock
+.worker.log
+.request.json
+.outcome.json
+
+# Python, test and build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+dist/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+adbkey
+adbkey.pub
+.DS_Store
